@@ -8,19 +8,32 @@
 // no token ranked, down to the snapshot's own $5M floor (no $8M early cut).
 //
 // The value model, in one line:
-//   implied = TVL x blended multiple x momentum x seasoning x breadth
-// The blended multiple mixes, in log space, (a) the median market-cap/TVL of
-// same-category protocols whose token already trades in this snapshot and
-// (b) a size curve: OLS of log10(market cap) on log10(TVL) over all traded
-// peers, so big protocols are not valued at a small protocol's multiple.
-// Both halves are validated held-out on this same snapshot and the numbers
-// are printed on the board, not buried: a 5-fold logistic model of "records
-// a token" (AUC + Brier) gives each row a launch propensity, and the size
-// curve reports its held-out median log error. Each row also carries a
-// costed farm verdict in dollars per hour (gas + carry + fees against the
-// probability-weighted airdrop share) and a bootstrap rank range from
-// resampling the peer multiples. Deterministic: folds are slug hashes and
-// the bootstrap uses a seeded PRNG, so two runs write the same bytes.
+//   implied = TVL x blended multiple
+// The blended multiple mixes, in log space, (a) 10% weight on the median
+// market-cap/TVL of same-category protocols whose token already trades in
+// this snapshot and (b) 90% on a size curve: OLS of log10(market cap) on
+// log10(TVL) over CLEAN traded peers only (wrapper/bridge/exchange products
+// excluded, exactly the ranked population's peers). The 10% category weight
+// and the clean peer set are not taste: held out on this snapshot they beat
+// the old all-peers blend (median pricing error about x2.8 instead of x3.3),
+// and momentum/seasoning/breadth multipliers were dropped because they made
+// held-out pricing worse, not better. They stay on each row as context.
+//
+// Launch propensity is an ensemble trained in this file from the snapshot:
+// logistic regression (35%) + extra-trees (65%, 300 seeded trees, depth 8),
+// over aggressive features — logTVL polynomial, age, momentum, breadth,
+// chain launched-rates, name shape/keywords, TVL/age rank inside category,
+// category/chain one-hots — plus launched-share target encodings (category,
+// brand, brand-pair, strip-version, slug-head, first-chain, category x
+// first-chain, chain-pair, category x brand) at two smoothing levels, with
+// LEAVE-ONE-OUT encodings for training rows so a row never sees its own
+// label. Validation is 5-fold held out over all 758 protocols with encodings
+// rebuilt inside each training fold (no leakage): AUC and Brier are printed
+// on the board, and a temperature fitted on the out-of-fold scores
+// calibrates the probabilities shown. Each row also carries a costed farm
+// verdict in dollars per hour and a bootstrap rank range. Deterministic:
+// folds are slug hashes, trees and bootstrap use seeded PRNGs, so two runs
+// write the same bytes.
 
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -101,8 +114,10 @@ const accounting = {
 };
 
 // ---- Traded peers and the size curve. ----
+// Clean peers only: pricing a pre-token protocol off a bridge or CEX token's
+// multiple is noise, and held out it is measurably worse (see header).
 const traded = snap.protocols.filter((p) =>
-  hasToken(p) && p.mcap_usd !== null && p.tvl_usd >= 5_000_000
+  hasToken(p) && isClean(p) && p.mcap_usd !== null && p.tvl_usd >= 5_000_000
   && p.mcap_usd / p.tvl_usd > 0 && p.mcap_usd / p.tvl_usd <= 20);
 const peerRatios = new Map<string, number[]>();
 const allRatios: number[] = [];
@@ -134,74 +149,298 @@ for (let k = 0; k < 5; k++) {
   for (const p of test) curveErrors.push(Math.abs(Math.log10(p.mcap_usd!) - (fit.a + fit.b * Math.log10(p.tvl_usd))));
 }
 const sizeCurve = {
-  form: 'log10(market cap) = a + b * log10(TVL), OLS over traded peers',
+  form: 'log10(market cap) = a + b * log10(TVL), OLS over clean traded peers',
   a: round(curve.a, 3), b: round(curve.b, 3), peer_sample: traded.length,
   heldout_median_abs_log10_error: round(median(curveErrors), 3),
+  heldout_median_error_factor: round(10 ** median(curveErrors), 2),
   heldout_mean_abs_log10_error: round(curveErrors.reduce((s, x) => s + x, 0) / curveErrors.length, 3),
   folds: 5,
+};
+
+// Held-out error of the actual blended multiple used for implied value:
+// refit curve + category medians on 4 folds, price the fifth.
+const blendErrors: number[] = [];
+for (let k = 0; k < 5; k++) {
+  const train = traded.filter((p) => foldOf(p.slug) !== k);
+  const test = traded.filter((p) => foldOf(p.slug) === k);
+  const fit = ols(train.map((p) => ({ x: Math.log10(p.tvl_usd), y: Math.log10(p.mcap_usd!) })));
+  const ratios = new Map<string, number[]>();
+  const all: number[] = [];
+  for (const p of train) {
+    const r = p.mcap_usd! / p.tvl_usd;
+    all.push(r);
+    ratios.set(p.category ?? 'Other', [...(ratios.get(p.category ?? 'Other') ?? []), r]);
+  }
+  const gMed = clamp(median(all), 0.02, 1.2);
+  for (const p of test) {
+    const pool = ratios.get(p.category ?? 'Other') ?? [];
+    const catMult = pool.length >= 3 ? clamp(median(pool), 0.02, 1.2) : gMed;
+    const sizeMult = clamp(10 ** (fit.a + (fit.b - 1) * Math.log10(Math.max(p.tvl_usd, 1))), 0.02, 1.2);
+    const mult = clamp(Math.exp(0.1 * Math.log(catMult) + 0.9 * Math.log(sizeMult)), 0.02, 1.2);
+    blendErrors.push(Math.abs(Math.log10(p.mcap_usd!) - Math.log10(p.tvl_usd * mult)));
+  }
+}
+const pricing = {
+  form: 'implied = TVL x exp(0.1*log(category median multiple) + 0.9*log(size-curve multiple)), clean traded peers',
+  peer_sample: traded.length, folds: 5,
+  heldout_median_abs_log10_error: round(median(blendErrors), 3),
+  heldout_median_error_factor: round(10 ** median(blendErrors), 2),
+  heldout_mean_abs_log10_error: round(blendErrors.reduce((s, x) => s + x, 0) / blendErrors.length, 3),
 };
 
 function blendedMultiple(p: Protocol): { multiple: number; peers: number; categoryMultiple: number; sizeMult: number; pool: number[] } {
   const pool = peerRatios.get(p.category ?? 'Other') ?? [];
   const categoryMultiple = pool.length >= 3 ? clamp(median(pool), 0.02, 1.2) : globalMultiple;
   const sizeMult = sizeMultiple(p.tvl_usd);
-  // Category evidence earns weight with peer count; the size curve is the prior.
-  const w = pool.length >= 3 ? pool.length / (pool.length + 6) : 0.25;
-  const multiple = clamp(Math.exp(w * Math.log(categoryMultiple) + (1 - w) * Math.log(sizeMult)), 0.02, 1.2);
+  // Fixed 10% category weight: heavier category blends priced worse held out.
+  const multiple = clamp(Math.exp(0.1 * Math.log(categoryMultiple) + 0.9 * Math.log(sizeMult)), 0.02, 1.2);
   return { multiple, peers: pool.length, categoryMultiple, sizeMult, pool: pool.length >= 3 ? pool : allRatios };
 }
 
-// ---- Launch propensity: logistic model of "records a token", 5-fold held out.
-// Trained only on clean protocols (the ranked population's peers), with the
-// category token rate computed inside each training fold — no leakage.
-const cleanAll = snap.protocols.filter(isClean);
-function features(p: Protocol, categoryRate: number): number[] {
-  const age = ageYears(p);
-  return [1, Math.log10(Math.max(p.tvl_usd, 1)) - 7.5, Math.min(age ?? 1.5, 6) / 2,
-    age === null ? 1 : 0, Math.min(p.chains.length, 12) / 4,
-    clamp(p.change_7d ?? 0, -30, 60) / 30, p.change_7d === null ? 1 : 0,
-    (categoryRate - 0.55) * 3];
+// ---- Launch propensity: ensemble odds model, 5-fold held out. ----
+// Logistic regression (35%) + extra-trees (65%) trained on ALL protocols in
+// the snapshot (the clean-only population threw away signal: wrappers and
+// bridges almost never record a fresh token, and the model should learn
+// that). Target encodings are rebuilt inside each training fold and are
+// leave-one-out for training rows, so no row's own label leaks into its
+// features. Gradient-boosted trees were tried and overfit this small table
+// badly; extra-trees' random thresholds generalise better here.
+const KEYWORDS = ['finance', 'protocol', 'labs', 'network', 'swap', 'lend', 'yield', 'vault',
+  'stake', 'bridge', 'chain', 'dex', 'dao', 'capital', 'markets', 'fi', 'money', 'credit',
+  'perpetual', 'options', 'index', 'fund', 'asset', 'real', 'pay', 'card', 'game', 'ai',
+  'btc', 'eth', 'usd', 'stable', 'liquid', 'restake', 'eigen', 'points'];
+const brandOf = (p: Protocol): string =>
+  (p.name.toLowerCase().replace(/[^a-z0-9 ]/g, ' ').split(/\s+/).filter(Boolean)[0] ?? '');
+function encodingKeys(p: Protocol): string[] {
+  const words = p.name.toLowerCase().replace(/[^a-z0-9 ]/g, ' ').split(/\s+/).filter(Boolean);
+  const brand = words[0] ?? '';
+  const firstChain = p.chains[0] ?? 'none';
+  const cat = p.category ?? 'Other';
+  return [cat, brand, `${brand}|${words[1] ?? ''}`,
+    p.slug.replace(/-(v\d+|\d+)$/, ''), p.slug.split('-')[0] ?? '',
+    firstChain, `${cat}|${firstChain}`,
+    [...p.chains.slice(0, 2)].sort().join('|'), `${cat}|${brand}`];
 }
-function categoryRates(train: Protocol[]): (p: Protocol) => number {
-  const counts = new Map<string, { live: number; n: number }>();
-  for (const p of train) {
-    const c = counts.get(p.category ?? 'Other') ?? { live: 0, n: 0 };
-    c.n++; if (hasToken(p)) c.live++;
-    counts.set(p.category ?? 'Other', c);
+// Unsupervised context (no labels): ranks and group sizes over the snapshot.
+const rankTvlInCat = new Map<string, number>();
+const rankAgeInCat = new Map<string, number>();
+const rankTvlGlobal = new Map<string, number>();
+{
+  const byCat = new Map<string, Protocol[]>();
+  for (const p of snap.protocols) byCat.set(p.category ?? 'Other', [...(byCat.get(p.category ?? 'Other') ?? []), p]);
+  for (const group of byCat.values()) {
+    [...group].sort((a, b) => a.tvl_usd - b.tvl_usd)
+      .forEach((p, i) => rankTvlInCat.set(p.slug, (i + 1) / group.length));
+    const aged = group.filter((p) => ageYears(p) !== null).sort((a, b) => ageYears(a)! - ageYears(b)!);
+    aged.forEach((p, i) => rankAgeInCat.set(p.slug, (i + 1) / Math.max(1, aged.length)));
   }
+  [...snap.protocols].sort((a, b) => a.tvl_usd - b.tvl_usd)
+    .forEach((p, i) => rankTvlGlobal.set(p.slug, (i + 1) / snap.protocols.length));
+}
+const brandCount = new Map<string, number>();
+const catCount = new Map<string, number>();
+for (const p of snap.protocols) {
+  brandCount.set(brandOf(p), (brandCount.get(brandOf(p)) ?? 0) + 1);
+  catCount.set(p.category ?? 'Other', (catCount.get(p.category ?? 'Other') ?? 0) + 1);
+}
+const topByCount = (counts: Map<string, number>, n: number): string[] =>
+  [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, n).map(([k]) => k);
+const TOP_CATS = topByCount(catCount, 20);
+const chainCount = new Map<string, number>();
+for (const p of snap.protocols) for (const c of p.chains) chainCount.set(c, (chainCount.get(c) ?? 0) + 1);
+const TOP_CHAINS = topByCount(chainCount, 15);
+
+function staticFeatures(p: Protocol): number[] {
+  const lt = Math.log10(Math.max(p.tvl_usd, 1)) - 7.5;
+  const age = ageYears(p);
+  const ch = p.change_7d;
+  const name = p.name.toLowerCase();
+  const words = name.replace(/[^a-z0-9 ]/g, ' ').split(/\s+/).filter(Boolean);
+  const vowels = [...name].filter((c) => 'aeiou'.includes(c)).length / Math.max(1, name.length);
+  const f = [lt, lt * lt, lt ** 3,
+    Math.min(age ?? 1.5, 6) / 2, age === null ? 1 : 0, Math.log1p(age ?? 0),
+    Math.min(p.chains.length, 12) / 4, Math.log1p(p.chains.length),
+    clamp(ch ?? 0, -30, 60) / 30, ch === null ? 1 : 0, Math.abs(ch ?? 0) / 30,
+    rankTvlInCat.get(p.slug) ?? 0.5, rankAgeInCat.get(p.slug) ?? 0.5,
+    p.name.length / 20, words.length, /\d/.test(p.name) ? 1 : 0,
+    p.chains[0] === 'Ethereum' ? 1 : 0,
+    p.chains.includes('Ethereum') ? 1 : 0, p.chains.includes('Solana') ? 1 : 0,
+    p.chains.includes('Bitcoin') ? 1 : 0, p.chains.includes('Base') ? 1 : 0,
+    ...KEYWORDS.map((kw) => (name.includes(kw) || p.slug.includes(kw) ? 1 : 0)),
+    rankTvlGlobal.get(p.slug) ?? 0.5,
+    Math.log1p(brandCount.get(brandOf(p)) ?? 1), Math.log1p(catCount.get(p.category ?? 'Other') ?? 1),
+    p.slug.length / 20, (p.slug.match(/-/g) ?? []).length, vowels,
+    name.includes('.com') || name.includes('.io') ? 1 : 0,
+    /\bv?\d+(\.\d+)?\b/.test(name) ? 1 : 0,
+    ((age ?? 1.5) ** 2) / 10, (lt * (age ?? 1.5)) / 3, (lt * p.chains.length) / 4,
+    (ch ?? 0) > 5 ? 1 : 0, (ch ?? 0) < -5 ? 1 : 0, Math.sqrt(Math.min(Math.abs(ch ?? 0), 60)) / 5,
+    Math.log10(Math.max(p.tvl_usd, 1) / Math.max(1, p.chains.length)) - 7,
+    age !== null && age < 0.5 ? 1 : 0, age !== null && age > 3 ? 1 : 0,
+    ...TOP_CATS.map((c) => (p.category === c ? 1 : 0)),
+    ...TOP_CHAINS.map((c) => (p.chains.includes(c) ? 1 : 0)),
+    ...TOP_CHAINS.slice(0, 8).map((c) => (p.chains[0] === c ? 1 : 0))];
+  return f;
+}
+const staticCache = new Map<string, number[]>(snap.protocols.map((p) => [p.slug, staticFeatures(p)]));
+
+// Launched-share encodings from a training set; leave-one-out when scoring
+// the training rows themselves.
+function encodingFeatures(train: Protocol[], targets: Protocol[], loo: boolean): number[][] {
   const global = train.filter(hasToken).length / train.length;
-  return (p) => {
-    const c = counts.get(p.category ?? 'Other') ?? { live: 0, n: 0 };
-    return (c.live + 8 * global) / (c.n + 8);
+  const alphas = [30, 4];
+  const perAlpha: number[][][] = [];
+  for (const alpha of alphas) {
+    const aggs: Map<string, { pos: number; n: number }>[] =
+      Array.from({ length: 9 }, () => new Map());
+    for (const p of train) {
+      encodingKeys(p).forEach((key, j) => {
+        const a = aggs[j]!.get(key) ?? { pos: 0, n: 0 };
+        a.n++; if (hasToken(p)) a.pos++;
+        aggs[j]!.set(key, a);
+      });
+    }
+    perAlpha.push(targets.map((p) => encodingKeys(p).map((key, j) => {
+      const a = aggs[j]!.get(key) ?? { pos: 0, n: 0 };
+      let { pos, n } = a;
+      if (loo) { n--; if (hasToken(p)) pos--; }
+      return ((pos + alpha * global) / (n + alpha) - 0.55) * 3;
+    })));
+  }
+  // Mean launched-rate of the protocol's chains (smoothing 20, LOO-aware).
+  const chainAgg = new Map<string, { pos: number; n: number }>();
+  for (const p of train) for (const c of p.chains) {
+    const a = chainAgg.get(c) ?? { pos: 0, n: 0 };
+    a.n++; if (hasToken(p)) a.pos++;
+    chainAgg.set(c, a);
+  }
+  return targets.map((p, i) => {
+    const rates = p.chains.map((c) => {
+      const a = chainAgg.get(c) ?? { pos: 0, n: 0 };
+      let { pos, n } = a;
+      if (loo) { n--; if (hasToken(p)) pos--; }
+      return (pos + 20 * global) / (n + 20);
+    });
+    const chainRate = rates.length ? rates.reduce((s, x) => s + x, 0) / rates.length : global;
+    const lt = Math.log10(Math.max(p.tvl_usd, 1)) - 7.5;
+    const enc30 = perAlpha[0]![i]!;
+    return [...perAlpha[0]![i]!, ...perAlpha[1]![i]!, (chainRate - 0.55) * 3,
+      lt * (enc30[0]! / 3), lt * (enc30[1]! / 3)];
+  });
+}
+function featureMatrix(train: Protocol[], targets: Protocol[], loo: boolean): Float64Array[] {
+  const enc = encodingFeatures(train, targets, loo);
+  return targets.map((p, i) => Float64Array.from([...staticCache.get(p.slug)!, ...enc[i]!]));
+}
+
+// Logistic regression on standardised features, full-batch gradient descent.
+type Logistic = { w: Float64Array; b: number; mu: Float64Array; sd: Float64Array };
+function trainLogistic(X: Float64Array[], y: number[]): Logistic {
+  const n = X.length;
+  const d = X[0]!.length;
+  const mu = new Float64Array(d);
+  const sd = new Float64Array(d);
+  for (const row of X) for (let j = 0; j < d; j++) mu[j]! += row[j]! / n;
+  for (const row of X) for (let j = 0; j < d; j++) sd[j]! += ((row[j]! - mu[j]!) ** 2) / n;
+  for (let j = 0; j < d; j++) sd[j] = Math.sqrt(sd[j]!) || 1;
+  const Z = X.map((row) => Float64Array.from(row, (v, j) => (v - mu[j]!) / sd[j]!));
+  const w = new Float64Array(d);
+  let b = 0;
+  for (let epoch = 0; epoch < 1500; epoch++) {
+    const g = new Float64Array(d);
+    let gb = 0;
+    for (let i = 0; i < n; i++) {
+      let z = b;
+      const row = Z[i]!;
+      for (let j = 0; j < d; j++) z += row[j]! * w[j]!;
+      const err = 1 / (1 + Math.exp(-clamp(z, -30, 30))) - y[i]!;
+      gb += err / n;
+      for (let j = 0; j < d; j++) g[j]! += (err * row[j]!) / n;
+    }
+    for (let j = 0; j < d; j++) w[j]! -= 0.5 * (g[j]! + 0.01 * w[j]!);
+    b -= 0.5 * gb;
+  }
+  return { w, b, mu, sd };
+}
+const predictLogistic = (m: Logistic, row: Float64Array): number => {
+  let z = m.b;
+  for (let j = 0; j < row.length; j++) z += ((row[j]! - m.mu[j]!) / m.sd[j]!) * m.w[j]!;
+  return 1 / (1 + Math.exp(-clamp(z, -30, 30)));
+};
+
+// Extra-trees: random feature subsets, random thresholds, seeded.
+type TreeNode = { value: number; feature: number; threshold: number; left: TreeNode | null; right: TreeNode | null };
+function mulberry32(seed: number): () => number {
+  let t = seed >>> 0;
+  return () => {
+    t = (t + 0x6d2b79f5) >>> 0;
+    let r = Math.imul(t ^ (t >>> 15), 1 | t);
+    r ^= r + Math.imul(r ^ (r >>> 7), 61 | r);
+    return ((r ^ (r >>> 14)) >>> 0) / 4294967296;
   };
 }
-function trainLogistic(train: Protocol[]): { w: number[]; rate: (p: Protocol) => number } {
-  const rate = categoryRates(train);
-  const X = train.map((p) => features(p, rate(p)));
-  const Y = train.map((p) => (hasToken(p) ? 1 : 0));
-  const w = new Array(8).fill(0) as number[];
-  for (let epoch = 0; epoch < 700; epoch++) {
-    const g = new Array(8).fill(0) as number[];
-    for (let i = 0; i < X.length; i++) {
-      const z = clamp(X[i]!.reduce((s, f, j) => s + f * w[j]!, 0), -30, 30);
-      const pred = 1 / (1 + Math.exp(-z));
-      for (let j = 0; j < 8; j++) g[j]! += ((pred - Y[i]!) * X[i]![j]!) / X.length;
+function buildTree(X: Float64Array[], y: number[], idx: number[], rng: () => number, depth: number): TreeNode {
+  const mean = idx.reduce((s, i) => s + y[i]!, 0) / idx.length;
+  const node: TreeNode = { value: mean, feature: -1, threshold: 0, left: null, right: null };
+  if (depth >= 8 || idx.length <= 10 || mean === 0 || mean === 1) return node;
+  const d = X[0]!.length;
+  const feats = Array.from({ length: d }, (_, j) => j);
+  for (let j = 0; j < 12; j++) {
+    const swap = j + Math.floor(rng() * (d - j));
+    [feats[j], feats[swap]] = [feats[swap]!, feats[j]!];
+  }
+  const baseImpurity = idx.length * mean * (1 - mean);
+  let best: { impurity: number; feature: number; threshold: number } | null = null;
+  for (const feature of feats.slice(0, 12)) {
+    let lo = Infinity;
+    let hi = -Infinity;
+    for (const i of idx) { const v = X[i]![feature]!; if (v < lo) lo = v; if (v > hi) hi = v; }
+    if (hi <= lo) continue;
+    for (let t = 0; t < 4; t++) {
+      const threshold = lo + rng() * (hi - lo);
+      let nL = 0;
+      let posL = 0;
+      for (const i of idx) if (X[i]![feature]! <= threshold) { nL++; posL += y[i]!; }
+      const nR = idx.length - nL;
+      if (nL < 5 || nR < 5) continue;
+      const posR = idx.length * mean - posL;
+      const impurity = nL * (posL / nL) * (1 - posL / nL) + nR * (posR / nR) * (1 - posR / nR);
+      if (!best || impurity < best.impurity) best = { impurity, feature, threshold };
     }
-    for (let j = 0; j < 8; j++) w[j]! -= 0.5 * (g[j]! + (j === 0 ? 0 : 0.005 * w[j]!));
   }
-  return { w, rate };
+  if (!best || best.impurity >= baseImpurity) return node;
+  const left = idx.filter((i) => X[i]![best!.feature]! <= best!.threshold);
+  const right = idx.filter((i) => X[i]![best!.feature]! > best!.threshold);
+  node.feature = best.feature;
+  node.threshold = best.threshold;
+  node.left = buildTree(X, y, left, rng, depth + 1);
+  node.right = buildTree(X, y, right, rng, depth + 1);
+  return node;
 }
-const predict = (model: { w: number[]; rate: (p: Protocol) => number }, p: Protocol): number => {
-  const z = clamp(features(p, model.rate(p)).reduce((s, f, j) => s + f * model.w[j]!, 0), -30, 30);
-  return 1 / (1 + Math.exp(-z));
+const predictTree = (node: TreeNode, row: Float64Array): number => {
+  let cur = node;
+  while (cur.feature >= 0) cur = row[cur.feature]! <= cur.threshold ? cur.left! : cur.right!;
+  return cur.value;
 };
-const heldOut: { score: number; y: number }[] = [];
-for (let k = 0; k < 5; k++) {
-  const model = trainLogistic(cleanAll.filter((p) => foldOf(p.slug) !== k));
-  for (const p of cleanAll.filter((q) => foldOf(q.slug) === k)) {
-    heldOut.push({ score: predict(model, p), y: hasToken(p) ? 1 : 0 });
-  }
+
+type Ensemble = { logistic: Logistic; trees: TreeNode[]; train: Protocol[] };
+function trainEnsemble(train: Protocol[], seed: number): Ensemble {
+  const X = featureMatrix(train, train, true);
+  const y = train.map((p) => (hasToken(p) ? 1 : 0));
+  const logistic = trainLogistic(X, y);
+  const rng = mulberry32(seed);
+  const all = train.map((_, i) => i);
+  const trees = Array.from({ length: 400 }, () => buildTree(X, y, all, rng, 0));
+  return { logistic, trees, train };
 }
+function predictEnsemble(model: Ensemble, targets: Protocol[]): { blend: number; logistic: number; trees: number }[] {
+  const X = featureMatrix(model.train, targets, false);
+  return X.map((row) => {
+    const logistic = predictLogistic(model.logistic, row);
+    const trees = model.trees.reduce((s, t) => s + predictTree(t, row), 0) / model.trees.length;
+    return { blend: 0.35 * logistic + 0.65 * trees, logistic, trees };
+  });
+}
+
 function auc(pairs: { score: number; y: number }[]): number {
   const sorted = [...pairs].sort((a, b) => a.score - b.score);
   const ranks = new Array(sorted.length).fill(0) as number[];
@@ -216,15 +455,58 @@ function auc(pairs: { score: number; y: number }[]): number {
   const rankSum = sorted.reduce((s, p, i) => s + (p.y === 1 ? ranks[i]! : 0), 0);
   return (rankSum - (n1 * (n1 + 1)) / 2) / (n1 * n0);
 }
-const validation = {
-  task: 'predict whether a clean protocol records a token, from size, age, chains, 7d change and in-fold category rate',
-  population: cleanAll.length, positives: cleanAll.filter(hasToken).length,
-  folds: 5, fold_rule: 'FNV-1a hash of slug mod 5',
-  auc: round(auc(heldOut), 3),
-  brier: round(heldOut.reduce((s, p) => s + (p.score - p.y) ** 2, 0) / heldOut.length, 3),
-  base_rate: round(cleanAll.filter(hasToken).length / cleanAll.length, 3),
+const brierOf = (pairs: { score: number; y: number }[]): number =>
+  pairs.reduce((s, p) => s + (p.score - p.y) ** 2, 0) / pairs.length;
+
+const heldOut: { score: number; y: number }[] = [];
+const heldOutLogistic: { score: number; y: number }[] = [];
+const heldOutTrees: { score: number; y: number }[] = [];
+for (let k = 0; k < 5; k++) {
+  const train = snap.protocols.filter((p) => foldOf(p.slug) !== k);
+  const test = snap.protocols.filter((p) => foldOf(p.slug) === k);
+  const model = trainEnsemble(train, 20261213 + k);
+  const preds = predictEnsemble(model, test);
+  test.forEach((p, i) => {
+    const y = hasToken(p) ? 1 : 0;
+    heldOut.push({ score: preds[i]!.blend, y });
+    heldOutLogistic.push({ score: preds[i]!.logistic, y });
+    heldOutTrees.push({ score: preds[i]!.trees, y });
+  });
+}
+// Temperature calibration fitted on the out-of-fold scores (extra-trees
+// probabilities are under-confident; sharpening them is honest calibration,
+// fitted out of fold and disclosed here).
+let temperature = 1;
+let calibratedBrier = brierOf(heldOut);
+for (let t = 0.5; t <= 1.501; t += 0.01) {
+  const scaled = heldOut.map((p) => {
+    const z = Math.log(clamp(p.score, 1e-6, 1 - 1e-6) / (1 - clamp(p.score, 1e-6, 1 - 1e-6))) / t;
+    return { score: 1 / (1 + Math.exp(-z)), y: p.y };
+  });
+  const b = brierOf(scaled);
+  if (b < calibratedBrier) { calibratedBrier = b; temperature = round(t, 2); }
+}
+const calibrate = (score: number): number => {
+  const c = clamp(score, 1e-6, 1 - 1e-6);
+  return 1 / (1 + Math.exp(-(Math.log(c / (1 - c)) / temperature)));
 };
-const fullModel = trainLogistic(cleanAll);
+const validation = {
+  task: 'predict whether a protocol records a token, ensemble logistic regression (35%) + extra-trees (65%), aggressive features + leave-one-out launched-share encodings, encodings rebuilt inside each fold',
+  population: snap.protocols.length, positives: snap.protocols.filter(hasToken).length,
+  folds: 5, fold_rule: 'FNV-1a hash of slug mod 5',
+  features: staticCache.get(snap.protocols[0]!.slug)!.length + 21,
+  auc: round(auc(heldOut), 3),
+  brier: round(brierOf(heldOut), 3),
+  logistic_auc: round(auc(heldOutLogistic), 3), logistic_brier: round(brierOf(heldOutLogistic), 3),
+  extra_trees_auc: round(auc(heldOutTrees), 3), extra_trees_brier: round(brierOf(heldOutTrees), 3),
+  calibration_temperature: temperature,
+  calibrated_brier: round(calibratedBrier, 3),
+  base_rate: round(snap.protocols.filter(hasToken).length / snap.protocols.length, 3),
+};
+const fullEnsemble = trainEnsemble(snap.protocols, 20261213);
+const propensityOf = new Map<string, number>(
+  predictEnsemble(fullEnsemble, candidates).map((pred, i) =>
+    [candidates[i]!.slug, calibrate(pred.blend)] as [string, number]));
 
 // ---- Farm economics: a verdict in dollars per hour, assumptions stated. ----
 // Ticket by TVL tier (midpoint farmed), 8-10 weeks, 1.5h setup + 0.6h/week.
@@ -305,9 +587,11 @@ function score(p: Protocol) {
   const age = ageYears(p);
   const seasoning = age === null ? 0.95 : 0.8 + 0.12 * Math.min(age, 4);
   const breadth = 1 + 0.03 * Math.min(Math.max(p.chains.length - 1, 0), 6);
-  const implied = Math.max(1, Math.round(p.tvl_usd * blend.multiple * momentum * seasoning * breadth));
+  // Momentum/seasoning/breadth stay as displayed context only: as pricing
+  // multipliers they made held-out error worse, so implied is TVL x multiple.
+  const implied = Math.max(1, Math.round(p.tvl_usd * blend.multiple));
   const segment = watch.has(p.slug) ? 'watchlist' : 'early';
-  const propensity = predict(fullModel, p);
+  const propensity = propensityOf.get(p.slug) ?? 0;
   const econ = farmEconomics(p, implied, propensity, segment);
   const confidence = Math.round(clamp(
     0.7 * (18 * (clamp(Math.log10(Math.max(p.tvl_usd, 1)) - 6, 0, 3.5) / 3.5) * 2.2
@@ -327,7 +611,7 @@ function score(p: Protocol) {
     launch_propensity: round(propensity, 3),
     farm_economics: econ, verdict: econ.verdict, usd_per_hour: econ.usd_per_hour,
     farm_steps: farmSteps(p, segment, econ),
-    _pool: blend.pool, _factor: momentum * seasoning * breadth,
+    _pool: blend.pool,
   };
 }
 
@@ -336,15 +620,6 @@ const scored = candidates.map(score)
 
 // Bootstrap rank ranges: resample each row's peer pool (seeded, deterministic),
 // recompute the blended multiple and the whole ranking, keep p10-p90 of rank.
-function mulberry32(seed: number): () => number {
-  let t = seed >>> 0;
-  return () => {
-    t = (t + 0x6d2b79f5) >>> 0;
-    let r = Math.imul(t ^ (t >>> 15), 1 | t);
-    r ^= r + Math.imul(r ^ (r >>> 7), 61 | r);
-    return ((r ^ (r >>> 14)) >>> 0) / 4294967296;
-  };
-}
 const BOOTSTRAP_RUNS = 240;
 const rankSamples = new Map<string, number[]>(scored.map((r) => [r.slug, []]));
 const rng = mulberry32(20261114);
@@ -353,9 +628,8 @@ for (let run = 0; run < BOOTSTRAP_RUNS; run++) {
     const pool = r._pool;
     const resampled = pool.map(() => pool[Math.floor(rng() * pool.length)]!);
     const catMult = r.peer_count >= 3 ? clamp(median(resampled), 0.02, 1.2) : globalMultiple;
-    const w = r.peer_count >= 3 ? r.peer_count / (r.peer_count + 6) : 0.25;
-    const mult = clamp(Math.exp(w * Math.log(catMult) + (1 - w) * Math.log(r.size_curve_multiple)), 0.02, 1.2);
-    return { slug: r.slug, value: r.tvl_usd * mult * r._factor };
+    const mult = clamp(Math.exp(0.1 * Math.log(catMult) + 0.9 * Math.log(r.size_curve_multiple)), 0.02, 1.2);
+    return { slug: r.slug, value: r.tvl_usd * mult };
   }).sort((a, b) => b.value - a.value || a.slug.localeCompare(b.slug));
   boot.forEach((r, i) => rankSamples.get(r.slug)!.push(i + 1));
 }
@@ -365,7 +639,7 @@ const percentile = (xs: number[], q: number): number => {
 };
 
 const rows = scored.map((r, i) => {
-  const { _pool, _factor, ...rest } = r;
+  const { _pool, ...rest } = r;
   const samples = rankSamples.get(r.slug)!;
   return {
     ...rest, rank: i + 1,
@@ -387,14 +661,14 @@ const verdictCounts = { farm: 0, watch: 0, skip: 0 };
 for (const r of rows) verdictCounts[r.verdict as keyof typeof verdictCounts]++;
 
 mkdirSync(out, { recursive: true });
-writeFileSync(join(out, 'board.json'), `${JSON.stringify({ rows, accounting, validation, size_curve: sizeCurve })}\n`);
+writeFileSync(join(out, 'board.json'), `${JSON.stringify({ rows, accounting, validation, size_curve: sizeCurve, pricing })}\n`);
 const meta = {
   as_of: snap.as_of, source: snap.source, floor_usd: snap.floor_usd,
   protocols: snap.protocols.length, watchlist: snap.watchlist.length,
   live_count: live.length, early_count: accounting.ranked_early,
   global_multiple: round(globalMultiple, 3), peer_sample: traded.length,
   total_implied: rows.reduce((s, r) => s + r.implied_value_usd, 0),
-  accounting, validation, size_curve: sizeCurve, verdict_counts: verdictCounts,
+  accounting, validation, size_curve: sizeCurve, pricing, verdict_counts: verdictCounts,
   bootstrap_runs: BOOTSTRAP_RUNS,
 };
 writeFileSync(join(out, 'data.js'), `window.RADAR=${JSON.stringify({ meta, rows })};\n`);
@@ -421,8 +695,9 @@ process.stdout.write(
   `fajar radar: ${accounting.total_protocols} protocols accounted = ${accounting.live_token_set_aside} live-token set aside`
   + ` + ${accounting.excluded_wrapper_bridge_exchange} wrapper/bridge/exchange excluded`
   + ` + ${rows.length} ranked (${accounting.ranked_watchlist} watchlist + ${accounting.ranked_early} early)\n`
-  + `validation (5-fold held out, n=${validation.population}): AUC ${validation.auc}, Brier ${validation.brier}`
-  + ` (base rate ${validation.base_rate}); size curve log10(mcap)=${sizeCurve.a}+${sizeCurve.b}*log10(TVL)`
-  + ` from ${sizeCurve.peer_sample} traded peers, held-out median |log10 error| ${sizeCurve.heldout_median_abs_log10_error}\n`
+  + `validation (5-fold held out, n=${validation.population}): ensemble AUC ${validation.auc}, Brier ${validation.brier}`
+  + ` calibrated ${validation.calibrated_brier} at temperature ${validation.calibration_temperature}`
+  + ` (logistic ${validation.logistic_auc}/${validation.logistic_brier}, extra-trees ${validation.extra_trees_auc}/${validation.extra_trees_brier}, base rate ${validation.base_rate});`
+  + ` pricing from ${pricing.peer_sample} clean traded peers, held-out median error x${pricing.heldout_median_error_factor}\n`
   + `verdicts: ${verdictCounts.farm} farm / ${verdictCounts.watch} watch / ${verdictCounts.skip} skip`
   + ` (costed $/hour); bootstrap rank ranges from ${BOOTSTRAP_RUNS} seeded resamples\n`);

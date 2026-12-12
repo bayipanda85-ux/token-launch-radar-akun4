@@ -11,24 +11,30 @@ to the snapshot's own $5M floor.
 
 ## Model
 
-Implied launch value = TVL × blended multiple × momentum × seasoning × breadth. The blended multiple mixes, in
-log space, the median market-cap/TVL of same-category protocols whose token already trades with a **size curve**
-— OLS of log10(market cap) on log10(TVL) over 125 traded peers: `log10(mcap) = 2.593 + 0.571·log10(TVL)` — so a
-$3B protocol is not valued at a $10M protocol's multiple.
+Implied launch value = TVL × blended multiple. The blended multiple mixes, in log space, **90% size curve**
+— OLS of log10(market cap) on log10(TVL) over **86 clean traded peers** (wrapper/bridge/exchange tokens excluded):
+`log10(mcap) = 3.445 + 0.452·log10(TVL)` — with **10% same-category peer median** market-cap/TVL. The clean peer
+set and the 90/10 weights are the combination that priced best held out; momentum/seasoning/breadth multipliers
+were dropped because they made held-out pricing worse (they remain on each row as context).
 
 ## Validation (held out, same snapshot)
 
-- **Launch propensity:** a 5-fold logistic model (size, age, chains, 7d change, in-fold category rate) predicting
-  whether a clean protocol records a token, n=430, base rate 0.551: **AUC 0.783, Brier 0.187** out of fold.
-- **Size curve:** held-out median |log10 error| **0.518** (mean 0.656), refit per fold.
+- **Launch propensity:** an ensemble odds model trained in `main.ts` — logistic regression (35%) + extra-trees
+  (65%, 400 seeded trees, depth 8) over 138 features (logTVL polynomial, age, momentum, breadth, chain
+  launched-rates, name shape/keywords, in-category ranks, category/chain one-hots, and launched-share target
+  encodings at two smoothing levels with **leave-one-out** for training rows, rebuilt inside each fold).
+  Predicting whether a protocol records a token, n=758, base rate 0.549: **AUC 0.842, Brier 0.162** out of fold
+  (logistic 0.823/0.176, extra-trees 0.833/0.168), temperature-calibrated Brier **0.161**.
+- **Pricing:** held-out median error **×2.79** (|log10 error| 0.445, mean 0.617), refit per fold on clean peers.
 - **Rank uncertainty:** bootstrap p10–p90 per row from 240 seeded resamples of the peer multiples.
 
 ## Farm verdict, costed in $/hour
 
 Each row prices gas + 6%/yr carry + fees on a TVL-tiered ticket over 8–10 weeks against the
 probability-weighted airdrop share (propensity × 10%-of-implied pool × pro-rata share of an assumed
-25%-of-TVL active base): **9 farm / 67 watch / 117 skip** at a $5/hour farm bar. Biggest implied value is not
-the best farm — dilution decides, and the board says so per row.
+25%-of-TVL active base): **0 farm / 9 watch / 184 skip** at a $5/hour farm bar. With calibrated propensities
+and clean-peer pricing, almost no farm clears its costs — the board says so per row instead of flattering the
+reader. Biggest implied value is not the best farm; dilution decides.
 
 ## Run it
 

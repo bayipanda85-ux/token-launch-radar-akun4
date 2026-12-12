@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fajar Radar — pre-token protocols ranked by implied launch value</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="hero">
+  <div class="wrap">
+    <p class="eyebrow">FAJAR RADAR · TOKEN LAUNCH RADAR</p>
+    <h1>The token doesn't exist yet.<br><span>The value already does.</span></h1>
+    <p class="lede" id="lede"></p>
+    <div class="kpis" id="kpis"></div>
+    <div class="formula" id="formula"></div>
+  </div>
+</header>
+<main class="wrap">
+  <section class="controls" aria-label="Filter the board">
+    <input id="q" type="search" placeholder="Search protocol, category, chain…" aria-label="Search">
+    <select id="segment" aria-label="Segment">
+      <option value="all">All pre-token</option>
+      <option value="watchlist">Watchlist only</option>
+      <option value="early">Early finds only</option>
+    </select>
+    <select id="category" aria-label="Category"></select>
+    <select id="chain" aria-label="Chain"></select>
+    <label class="check"><input type="checkbox" id="rising"> Rising 7d only</label>
+    <span class="count" id="count"></span>
+  </section>
+  <section class="board" aria-label="Ranked board">
+    <table>
+      <thead><tr>
+        <th data-sort="rank">#</th><th data-sort="name">Protocol</th><th data-sort="implied_value_usd">Implied value</th>
+        <th data-sort="tvl_usd">TVL</th><th data-sort="change_7d">7d</th><th data-sort="age_years">No-token age</th>
+        <th data-sort="confidence">Confidence</th><th>Segment</th>
+      </tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+    <p class="note" id="note"></p>
+  </section>
+  <footer>
+    <p>Method: implied value = TVL × peer multiple × momentum × seasoning × breadth. The peer multiple is the
+    median market-cap/TVL of same-category protocols whose token already trades in the same snapshot.
+    Protocols recording a live token are set aside, never ranked. “Records no token” is DefiLlama's record,
+    not proof none exists. Farming carries smart-contract and market risk; ticket sizes are caps, not advice.</p>
+  </footer>
+</main>
+<aside id="detail" aria-label="Protocol detail" hidden>
+  <button id="close" aria-label="Close detail">×</button>
+  <div id="detail-body"></div>
+</aside>
+<div id="scrim" hidden></div>
+<script src="../data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Fajar Radar — pre-token protocols ranked by implied launch value</title>
+<title>Fajar Radar — every pre-token protocol, accounted for and costed</title>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
@@ -13,6 +13,7 @@
     <h1>The token doesn't exist yet.<br><span>The value already does.</span></h1>
     <p class="lede" id="lede"></p>
     <div class="kpis" id="kpis"></div>
+    <div class="evidence" id="evidence"></div>
     <div class="formula" id="formula"></div>
   </div>
 </header>
@@ -24,6 +25,12 @@
       <option value="watchlist">Watchlist only</option>
       <option value="early">Early finds only</option>
     </select>
+    <select id="verdict" aria-label="Farm verdict">
+      <option value="all">Any verdict</option>
+      <option value="farm">Farm only</option>
+      <option value="watch">Watch only</option>
+      <option value="skip">Skip only</option>
+    </select>
     <select id="category" aria-label="Category"></select>
     <select id="chain" aria-label="Chain"></select>
     <label class="check"><input type="checkbox" id="rising"> Rising 7d only</label>
@@ -33,18 +40,22 @@
     <table>
       <thead><tr>
         <th data-sort="rank">#</th><th data-sort="name">Protocol</th><th data-sort="implied_value_usd">Implied value</th>
-        <th data-sort="tvl_usd">TVL</th><th data-sort="change_7d">7d</th><th data-sort="age_years">No-token age</th>
-        <th data-sort="confidence">Confidence</th><th>Segment</th>
+        <th data-sort="tvl_usd">TVL</th><th data-sort="change_7d">7d</th><th data-sort="usd_per_hour">Verdict $/hour</th>
+        <th data-sort="launch_propensity">Launch propensity</th><th>Segment</th>
       </tr></thead>
       <tbody id="rows"></tbody>
     </table>
     <p class="note" id="note"></p>
   </section>
   <footer>
-    <p>Method: implied value = TVL × peer multiple × momentum × seasoning × breadth. The peer multiple is the
-    median market-cap/TVL of same-category protocols whose token already trades in the same snapshot.
-    Protocols recording a live token are set aside, never ranked. “Records no token” is DefiLlama's record,
-    not proof none exists. Farming carries smart-contract and market risk; ticket sizes are caps, not advice.</p>
+    <p>Method: implied value = TVL × blended multiple × momentum × seasoning × breadth. The blended multiple
+    mixes the median market-cap/TVL of same-category protocols whose token already trades with a size curve
+    (log market cap on log TVL over all traded peers), so a $3B protocol is not valued at a $10M protocol's
+    multiple. Launch propensity comes from a logistic model validated held-out on this same snapshot; the
+    farm verdict prices gas, carry and fees against the probability-weighted airdrop share, in dollars per
+    hour. Rank ranges are bootstrap p10–p90 over resampled peer multiples. Protocols recording a live token
+    are set aside, never ranked. “Records no token” is DefiLlama's record, not proof none exists. Farming
+    carries smart-contract and market risk; ticket sizes are caps, not advice.</p>
   </footer>
 </main>
 <aside id="detail" aria-label="Protocol detail" hidden>

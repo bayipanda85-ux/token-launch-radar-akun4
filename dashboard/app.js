@@ -11,7 +11,7 @@ const money = (v) => v >= 1e9 ? '$' + (v / 1e9).toFixed(2) + 'B'
   : v >= 1e3 ? '$' + Math.round(v / 1e3) + 'K' : '$' + v;
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const maxImplied = rows[0].implied_value_usd;
-const acc = meta.accounting, val = meta.validation, curve = meta.size_curve;
+const acc = meta.accounting, val = meta.validation, curve = meta.size_curve, pricing = meta.pricing;
 
 $('lede').textContent = `Every protocol in the sealed DefiLlama snapshot of ${meta.as_of}, accounted for in the open: `
   + `the ones recording no token, ranked by what their token would be worth at peer valuations today — `
@@ -25,17 +25,21 @@ $('kpis').innerHTML = [
 const excludedList = Object.entries(acc.excluded_by_category)
   .sort((a, b) => b[1] - a[1]).map(([c, n]) => `${esc(c)} ${n}`).join(' · ');
 $('evidence').innerHTML =
-  `<div><b>Held-out validation, same snapshot.</b> A 5-fold logistic model predicting whether a clean protocol `
-  + `records a token (n=${val.population}, base rate ${val.base_rate}) scores <b>AUC ${val.auc}</b> and `
-  + `<b>Brier ${val.brier}</b> out of fold; its probability is each row's launch propensity. `
-  + `The size curve log<sub>10</sub>(market cap) = ${curve.a} + ${curve.b}·log<sub>10</sub>(TVL) is fit on `
-  + `${curve.peer_sample} traded peers; held-out median |log<sub>10</sub> error| ${curve.heldout_median_abs_log10_error}.</div>`
+  `<div><b>Held-out validation, same snapshot.</b> An ensemble odds model — logistic regression (35%) + `
+  + `extra-trees (65%, 400 seeded trees), ${val.features} features with leave-one-out launched-share encodings — `
+  + `predicting whether a protocol records a token (n=${val.population}, base rate ${val.base_rate}) scores `
+  + `<b>AUC ${val.auc}</b> and <b>Brier ${val.brier}</b> out of fold (logistic ${val.logistic_auc}/${val.logistic_brier}, `
+  + `extra-trees ${val.extra_trees_auc}/${val.extra_trees_brier}); temperature-calibrated Brier ${val.calibrated_brier}. `
+  + `Its calibrated probability is each row's launch propensity. Pricing is fit on ${pricing.peer_sample} clean traded `
+  + `peers only; held-out median pricing error <b>×${pricing.heldout_median_error_factor}</b>.</div>`
   + `<div><b>Excluded, by reason:</b> ${excludedList} · wrapped/versioned name ${acc.excluded_by_wrapped_or_versioned_name}. `
   + `<b>Verdicts:</b> ${meta.verdict_counts.farm} farm · ${meta.verdict_counts.watch} watch · ${meta.verdict_counts.skip} skip `
   + `at a $5/hour farm bar, costed per row. Rank ranges: bootstrap p10–p90 over ${meta.bootstrap_runs} seeded resamples of the peer multiples.</div>`;
-$('formula').innerHTML = `<b>Implied value = TVL × blended multiple × momentum × seasoning × breadth.</b> `
-  + `Blended multiple: same-category traded-peer median (global ${meta.global_multiple}× from ${meta.peer_sample} peers) `
-  + `mixed in log space with the size curve, weighted by peer count. Combined implied value ${money(meta.total_implied)}.`;
+$('formula').innerHTML = `<b>Implied value = TVL × blended multiple.</b> `
+  + `Blended multiple: 90% size curve log<sub>10</sub>(market cap) = ${curve.a} + ${curve.b}·log<sub>10</sub>(TVL) `
+  + `over ${curve.peer_sample} clean traded peers + 10% same-category peer median (global ${meta.global_multiple}×), `
+  + `mixed in log space — the weights that priced best held out. Momentum, seasoning and breadth are shown per row `
+  + `as context, not multipliers: as multipliers they made held-out pricing worse. Combined implied value ${money(meta.total_implied)}.`;
 
 const fill = (id, values, label) => {
   $(id).innerHTML = `<option value="all">${label}</option>`
@@ -99,10 +103,10 @@ function openDetail(slug) {
     <div class="sub">implied launch value if it issued at peer valuations today</div>
     <div class="waterfall">
       <div><span>TVL in snapshot</span><b>${money(r.tvl_usd)}</b></div>
-      <div><span>× blended multiple (category ${r.category_multiple}× from ${r.peer_count} peers, size curve ${r.size_curve_multiple}×)</span><b>${r.peer_multiple}×</b></div>
-      <div><span>× momentum (7d TVL ${r.change_7d === null ? 'unreported' : (r.change_7d >= 0 ? '+' : '') + r.change_7d.toFixed(1) + '%'})</span><b>${r.momentum}×</b></div>
-      <div><span>× seasoning (${r.age_years === null ? 'listing date unknown' : r.age_years.toFixed(1) + ' years, no token'})</span><b>${r.seasoning}×</b></div>
-      <div><span>× breadth (${r.chains.length} chain${r.chains.length === 1 ? '' : 's'})</span><b>${r.breadth}×</b></div>
+      <div><span>× blended multiple (90% size curve ${r.size_curve_multiple}× + 10% category ${r.category_multiple}× from ${r.peer_count} clean peers)</span><b>${r.peer_multiple}×</b></div>
+      <div><span>context: momentum (7d TVL ${r.change_7d === null ? 'unreported' : (r.change_7d >= 0 ? '+' : '') + r.change_7d.toFixed(1) + '%'})</span><b>${r.momentum}×</b></div>
+      <div><span>context: seasoning (${r.age_years === null ? 'listing date unknown' : r.age_years.toFixed(1) + ' years, no token'})</span><b>${r.seasoning}×</b></div>
+      <div><span>context: breadth (${r.chains.length} chain${r.chains.length === 1 ? '' : 's'})</span><b>${r.breadth}×</b></div>
       <div><span>= implied value</span><b>${money(r.implied_value_usd)}</b></div>
     </div>
     <h3>Farm verdict — costed in $/hour</h3>

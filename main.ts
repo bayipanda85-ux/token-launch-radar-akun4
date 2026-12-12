@@ -44,6 +44,7 @@ const watch = new Set(snap.watchlist);
 const hasToken = (p: Protocol): boolean => p.symbol !== null || p.gecko_id !== null;
 const clamp = (x: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, x));
 const median = (xs: number[]): number => {
+  if (!xs.length) return 0; // no traded peers in the snapshot: caller falls back
   const s = [...xs].sort((a, b) => a - b);
   return s.length % 2 ? s[(s.length - 1) / 2]! : (s[s.length / 2 - 1]! + s[s.length / 2]!) / 2;
 };
